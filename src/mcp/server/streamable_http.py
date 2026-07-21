@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
 from typing import Any, Final
+from uuid import uuid4
 
 import anyio
 import pydantic_core
@@ -196,6 +197,11 @@ class StreamableHTTPServerTransport:
             ],
         ] = {}
         self._sse_stream_writers: dict[RequestId, MemoryObjectSendStream[SSEEvent]] = {}
+        # Routing aliases for requests whose JSON-RPC id collided with one
+        # already in flight: alias routing key -> the client's original id.
+        # An entry lives from dispatch until its response passes through
+        # `message_router`, which restores the original id on the wire.
+        self._request_id_aliases: dict[StreamId, RequestId] = {}
         self._terminated = False
         # Idle timeout cancel scope; managed by the session manager.
         self.idle_scope: anyio.CancelScope | None = None
@@ -549,11 +555,29 @@ class StreamableHTTPServerTransport:
 
             request_id = str(message.id)
 
+            # JSON-RPC ids are only unique per requestor, so a client that
+            # multiplexes several logical clients over one session produces
+            # colliding in-flight ids as normal operation (see #3137).
+            # Blindly reusing the id as the routing key would let the newcomer
+            # steal the in-flight request's slot and receive its response.
+            # Route the newcomer under a private alias instead: the session
+            # processes it under the alias, and `message_router` restores the
+            # client's original id on the way back out.
+            if request_id in self._request_streams:
+                alias = f"{request_id}-dup-{uuid4().hex}"
+                self._request_id_aliases[alias] = message.id
+                message = message.model_copy(update={"id": alias})
+                request_id = alias
+
+            # Reserve the routing slot synchronously with the collision check
+            # above; an await between the two would let a concurrent same-id
+            # POST pass the check before this registration lands.
+            self._request_streams[request_id] = anyio.create_memory_object_stream[EventMessage](
+                REQUEST_STREAM_BUFFER_SIZE
+            )
+            request_stream_reader = self._request_streams[request_id][1]
+
             if self.is_json_response_enabled:
-                self._request_streams[request_id] = anyio.create_memory_object_stream[EventMessage](
-                    REQUEST_STREAM_BUFFER_SIZE
-                )
-                request_stream_reader = self._request_streams[request_id][1]
                 # Process the message
                 metadata = ServerMessageMetadata(request_context=request)
                 session_message = SessionMessage(message, metadata=metadata)
@@ -597,18 +621,21 @@ class StreamableHTTPServerTransport:
                 finally:
                     await self._clean_up_memory_streams(request_id)
             else:
-                # Mint the priming event before any per-request state exists:
                 # `EventStore.store_event` is user code and may raise, in which
-                # case the outer handler returns a 500 with nothing to clean up.
-                # Still strictly precedes dispatch, so storage order == wire order.
-                priming_event = await self._mint_priming_event(request_id, protocol_version)
+                # case the outer handler returns a 500; release the routing
+                # slot reserved above so nothing is left in flight. Priming
+                # still strictly precedes dispatch, so storage order == wire order.
+                try:
+                    priming_event = await self._mint_priming_event(request_id, protocol_version)
+                except BaseException:
+                    self._request_id_aliases.pop(request_id, None)
+                    send_stream, receive_stream = self._request_streams.pop(request_id)
+                    send_stream.close()
+                    receive_stream.close()
+                    raise
 
                 sse_stream_writer, sse_stream_reader = anyio.create_memory_object_stream[SSEEvent](0)
                 self._sse_stream_writers[request_id] = sse_stream_writer
-                self._request_streams[request_id] = anyio.create_memory_object_stream[EventMessage](
-                    REQUEST_STREAM_BUFFER_SIZE
-                )
-                request_stream_reader = self._request_streams[request_id][1]
 
                 headers = {
                     "Cache-Control": "no-cache, no-transform",
@@ -788,6 +815,7 @@ class StreamableHTTPServerTransport:
 
         # Clear the request streams dictionary immediately
         self._request_streams.clear()
+        self._request_id_aliases.clear()
         try:
             if self._read_stream_writer is not None:  # pragma: no branch
                 await self._read_stream_writer.aclose()
@@ -987,6 +1015,14 @@ class StreamableHTTPServerTransport:
                         # the GET stream since they can't be correlated.
                         if isinstance(message, JSONRPCResponse | JSONRPCError) and message.id is not None:
                             target_request_id = str(message.id)
+                            # A request routed under a collision alias is
+                            # answered under that alias; restore the client's
+                            # original id before the message is stored or put
+                            # on the wire. The alias is single-use: a request
+                            # gets exactly one response.
+                            original_id = self._request_id_aliases.pop(target_request_id, None)
+                            if original_id is not None:
+                                message = message.model_copy(update={"id": original_id})
                         # Extract related_request_id from meta if it exists
                         elif (
                             session_message.metadata is not None
@@ -1039,6 +1075,7 @@ class StreamableHTTPServerTransport:
                 for stream_id in list(self._request_streams.keys()):
                     await self._clean_up_memory_streams(stream_id)
                 self._request_streams.clear()
+                self._request_id_aliases.clear()
 
                 # Clean up the read and write streams
                 try:

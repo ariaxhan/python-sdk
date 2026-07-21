@@ -20,7 +20,7 @@ import httpx2
 import mcp_types as types
 import pytest
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from httpx2 import ServerSentEvent
+from httpx2 import EventSource, ServerSentEvent
 from mcp_types import (
     DEFAULT_NEGOTIATED_VERSION,
     INVALID_PARAMS,
@@ -2283,3 +2283,187 @@ async def test_standalone_stream_teardown_between_dequeues_is_not_an_error(
     assert body_chunks[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
     assert "Error in standalone SSE writer" not in caplog.text
     assert "Error in standalone SSE response" not in caplog.text
+
+
+def _gated_server() -> tuple[Server[Any], dict[str, anyio.Event], dict[str, anyio.Event]]:
+    """A server whose `gate` tool parks each call until the test releases it by name."""
+    started = {"a": anyio.Event(), "b": anyio.Event()}
+    release = {"a": anyio.Event(), "b": anyio.Event()}
+
+    async def handle_call_tool(ctx: ServerRequestContext[Any], params: CallToolRequestParams) -> CallToolResult:
+        assert params.name == "gate"
+        assert params.arguments is not None
+        who = params.arguments["who"]
+        started[who].set()
+        await release[who].wait()
+        return CallToolResult(content=[TextContent(type="text", text=f"echo:{who}")])
+
+    server = Server("gated_server", on_call_tool=handle_call_tool)
+    return server, started, release
+
+
+def _gate_call(who: str) -> dict[str, Any]:
+    """A tools/call request body for the gate tool, deliberately reusing JSON-RPC id 1."""
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "gate", "arguments": {"who": who}},
+    }
+
+
+@pytest.mark.anyio
+async def test_concurrent_requests_sharing_a_json_rpc_id_each_receive_their_own_response() -> None:
+    """Two overlapping POSTs reusing one JSON-RPC id are each answered on their own SSE stream.
+
+    Regression test for #3137: the second POST used to steal the first's routing slot,
+    so one caller received the other's response and the rightful caller hung forever.
+    Raw HTTP because the SDK client mints unique ids, so it cannot produce this wire state.
+
+    Steps:
+    1. initialize a session
+    2. POST call a (id 1) and hold it mid-flight
+    3. POST call b (also id 1) and hold it mid-flight
+    4. release a: its response must arrive on a's stream
+    5. release b: its response must arrive on b's stream
+    """
+    server, started, release = _gated_server()
+    async with running_app(server=server) as app, make_client(app) as client:
+        init_response = await client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+            json=INIT_REQUEST,
+        )
+        assert init_response.status_code == 200
+        session_id = init_response.headers.get(MCP_SESSION_ID_HEADER)
+        assert session_id is not None
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            MCP_SESSION_ID_HEADER: session_id,
+        }
+
+        with anyio.fail_after(5):
+            async with client.stream("POST", "/mcp", headers=headers, json=_gate_call("a")) as response_a:
+                assert response_a.status_code == 200
+                await started["a"].wait()
+                async with client.stream("POST", "/mcp", headers=headers, json=_gate_call("b")) as response_b:
+                    assert response_b.status_code == 200
+                    await started["b"].wait()
+
+                    release["a"].set()
+                    payload_a = json.loads((await anext(aiter(EventSource(response_a)))).data)
+                    release["b"].set()
+                    payload_b = json.loads((await anext(aiter(EventSource(response_b)))).data)
+
+    assert payload_a["id"] == 1
+    assert payload_a["result"]["content"][0]["text"] == "echo:a"
+    assert payload_b["id"] == 1
+    assert payload_b["result"]["content"][0]["text"] == "echo:b"
+
+
+@pytest.mark.anyio
+async def test_json_mode_concurrent_requests_sharing_a_json_rpc_id_each_receive_their_own_response() -> None:
+    """With JSON response mode, overlapping POSTs reusing one JSON-RPC id each get their own body.
+
+    Regression test for #3137 on the JSON response path: the first caller's response is
+    delivered to the first caller even though a second same-id request completed after it
+    arrived. Raw HTTP because the SDK client mints unique ids.
+    """
+    server, started, release = _gated_server()
+    done = {"a": anyio.Event(), "b": anyio.Event()}
+    results: dict[str, Any] = {}
+    async with running_app(is_json_response_enabled=True, server=server) as app, make_client(app) as client:
+        init_response = await client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+            json=INIT_REQUEST,
+        )
+        assert init_response.status_code == 200
+        session_id = init_response.headers.get(MCP_SESSION_ID_HEADER)
+        assert session_id is not None
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            MCP_SESSION_ID_HEADER: session_id,
+        }
+
+        async def post(who: str) -> None:
+            response = await client.post("/mcp", headers=headers, json=_gate_call(who))
+            assert response.status_code == 200
+            results[who] = response.json()
+            done[who].set()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(post, "a")
+                await started["a"].wait()
+                tg.start_soon(post, "b")
+                await started["b"].wait()
+
+                release["a"].set()
+                await done["a"].wait()
+                release["b"].set()
+
+    assert results["a"]["id"] == 1
+    assert results["a"]["result"]["content"][0]["text"] == "echo:a"
+    assert results["b"]["id"] == 1
+    assert results["b"]["result"]["content"][0]["text"] == "echo:b"
+
+
+@pytest.mark.anyio
+async def test_priming_failure_releases_the_reserved_routing_slot() -> None:
+    """A POST whose priming event fails to store returns 500 and leaves no routing state behind.
+
+    The routing slot is reserved synchronously with the duplicate-id check (an await between
+    the two would let a concurrent same-id POST slip past it), so a priming failure must
+    release the reservation again: a retry of the same id is routed under its own id, not
+    treated as a duplicate of the failed attempt.
+    """
+
+    class FlakyEventStore(SimpleEventStore):
+        """Fails the first priming store (message is None), then behaves normally."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_next_priming = True
+
+        async def store_event(self, stream_id: StreamId, message: types.JSONRPCMessage | None) -> EventId:
+            if message is None and self.fail_next_priming:
+                self.fail_next_priming = False
+                raise RuntimeError("event store unavailable")
+            return await super().store_event(stream_id, message)
+
+    store = FlakyEventStore()
+    async with running_app(event_store=store) as app, make_client(app) as client:
+        init_response = await client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+            json=INIT_REQUEST,
+        )
+        assert init_response.status_code == 200
+        session_id = init_response.headers.get(MCP_SESSION_ID_HEADER)
+        assert session_id is not None
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            MCP_SESSION_ID_HEADER: session_id,
+            MCP_PROTOCOL_VERSION_HEADER: "2025-11-25",
+        }
+        list_call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+        response = await client.post("/mcp", headers=headers, json=list_call)
+        assert response.status_code == 500
+
+        with anyio.fail_after(5):
+            async with client.stream("POST", "/mcp", headers=headers, json=list_call) as retry:
+                assert retry.status_code == 200
+                source = aiter(EventSource(retry))
+                priming = await anext(source)
+                assert priming.data == ""
+                result = json.loads((await anext(source)).data)
+
+    assert result["id"] == 1
+    assert "tools" in result["result"]
+    # The retry ran under its own id: no collision alias leaked from the failed attempt.
+    assert {stream_id for stream_id, _, _ in store._events} == {"init-1", "1"}

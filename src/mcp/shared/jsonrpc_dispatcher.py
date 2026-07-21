@@ -149,6 +149,24 @@ class _JSONRPCDispatchContext(Generic[TransportT]):
         return self._request_id
 
     @property
+    def _routing_id(self) -> RequestId | None:
+        """The id to stamp on outbound `related_request_id` metadata for this request.
+
+        Prefers the transport's `stream_id` (see `ServerMessageMetadata.stream_id`)
+        over the caller's own JSON-RPC id: the id is only unique within one
+        client's own request stream, so a session that multiplexes concurrent
+        requests sharing an id would route every message tagged with that id to
+        whichever request currently owns it (#3137). `stream_id` is minted by the
+        transport itself, never something the peer sent, so it can't collide.
+        Transports that never set it (or other `Dispatcher` uses, e.g. the
+        client side) get exactly today's behavior.
+        """
+        md = self.message_metadata
+        if isinstance(md, ServerMessageMetadata) and md.stream_id is not None:
+            return md.stream_id
+        return self._request_id
+
+    @property
     def can_send_request(self) -> bool:
         return self.transport.can_send_request and not self._closed
 
@@ -156,7 +174,7 @@ class _JSONRPCDispatchContext(Generic[TransportT]):
         if self._closed:
             logger.debug("dropped %s: dispatch context closed", method)
             return
-        await self._dispatcher.notify(method, params, opts, _related_request_id=self._request_id)
+        await self._dispatcher.notify(method, params, opts, _related_request_id=self._routing_id)
 
     async def send_raw_request(
         self,
@@ -166,7 +184,7 @@ class _JSONRPCDispatchContext(Generic[TransportT]):
     ) -> dict[str, Any]:
         if not self.can_send_request:
             raise NoBackChannelError(method)
-        return await self._dispatcher.send_raw_request(method, params, opts, _related_request_id=self._request_id)
+        return await self._dispatcher.send_raw_request(method, params, opts, _related_request_id=self._routing_id)
 
     async def progress(self, progress: float, total: float | None = None, message: str | None = None) -> None:
         if self._progress_token is None:
@@ -698,6 +716,22 @@ class JSONRPCDispatcher(Dispatcher[TransportT]):
 
         The single exception-to-wire boundary: handler exceptions become `JSONRPCError` here.
         """
+        # A transport that multiplexes concurrent requests over one wire (e.g.
+        # streamable HTTP) may stamp the inbound message with a `stream_id`
+        # identifying the physical connection the response must return on. The
+        # JSON-RPC id alone can't do this: it's only unique within one client's
+        # own request stream, so two concurrent requests sharing an id (legal
+        # per spec) would be indistinguishable to a transport routing purely on
+        # `id` (#3137). Echo it back as `related_request_id` - the same field
+        # `dctx._routing_id` already stamps on this request's outbound
+        # notifications - so `message_router` can prefer it over `id` for the
+        # response too. Absent a `stream_id`, this stays `None` and every write
+        # below falls back to today's `id`-only routing.
+        inbound_metadata = dctx.message_metadata
+        stream_id = inbound_metadata.stream_id if isinstance(inbound_metadata, ServerMessageMetadata) else None
+        response_metadata: MessageMetadata = (
+            ServerMessageMetadata(related_request_id=stream_id) if stream_id is not None else None
+        )
         answer_write_started = False
         try:
             with scope:
@@ -717,7 +751,7 @@ class JSONRPCDispatcher(Dispatcher[TransportT]):
                 # peers drop late responses, while a second answer for one id
                 # would break JSON-RPC.
                 answer_write_started = True
-                await self._write_result(req.id, result)
+                await self._write_result(req.id, result, response_metadata)
             if scope.cancelled_caught:
                 # anyio absorbs the scope's own cancel at __exit__, and
                 # `cancelled_caught` (unlike `cancel_called`) guarantees the
@@ -725,7 +759,7 @@ class JSONRPCDispatcher(Dispatcher[TransportT]):
                 # TODO(L38): spec says SHOULD NOT respond after cancel;
                 # the existing server always has, so match that for now.
                 answer_write_started = True
-                await self._write_error(req.id, ErrorData(code=0, message="Request cancelled"))
+                await self._write_error(req.id, ErrorData(code=0, message="Request cancelled"), response_metadata)
         except anyio.get_cancelled_exc_class():
             # Shutdown: answer the request so the peer isn't left waiting - unless
             # an answer write already started (it may have reached the transport;
@@ -733,7 +767,12 @@ class JSONRPCDispatcher(Dispatcher[TransportT]):
             # is needed because bare awaits re-raise here.
             if not answer_write_started:
                 await self._final_write(
-                    partial(self._write_error, req.id, ErrorData(code=CONNECTION_CLOSED, message="Connection closed")),
+                    partial(
+                        self._write_error,
+                        req.id,
+                        ErrorData(code=CONNECTION_CLOSED, message="Connection closed"),
+                        response_metadata,
+                    ),
                     shield=True,
                     timeout=_SHUTDOWN_WRITE_TIMEOUT,
                     describe=f"shutdown error response for request {req.id!r}",
@@ -742,12 +781,12 @@ class JSONRPCDispatcher(Dispatcher[TransportT]):
         except Exception as e:
             error = handler_exception_to_error_data(e)
             if error is not None:
-                await self._write_error(req.id, error)
+                await self._write_error(req.id, error, response_metadata)
             else:
                 logger.exception("handler for %r raised", req.method)
                 # TODO(L58): code=0 pins existing-server compat; JSON-RPC says
                 # INTERNAL_ERROR. Revisit per the suite's divergence entry.
-                await self._write_error(req.id, ErrorData(code=0, message=str(e)))
+                await self._write_error(req.id, ErrorData(code=0, message=str(e)), response_metadata)
                 if self._raise_handler_exceptions:
                     raise
         # No `_in_flight` pop here: the inner finally covers every path, and a late pop could evict a reused id.
@@ -759,15 +798,17 @@ class JSONRPCDispatcher(Dispatcher[TransportT]):
     async def _write(self, message: JSONRPCMessage, metadata: MessageMetadata = None) -> None:
         await self._write_stream.send(SessionMessage(message=message, metadata=metadata))
 
-    async def _write_result(self, request_id: RequestId, result: dict[str, Any]) -> None:
+    async def _write_result(
+        self, request_id: RequestId, result: dict[str, Any], metadata: MessageMetadata = None
+    ) -> None:
         try:
-            await self._write(JSONRPCResponse(jsonrpc="2.0", id=request_id, result=result))
+            await self._write(JSONRPCResponse(jsonrpc="2.0", id=request_id, result=result), metadata)
         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
             logger.debug("dropped result for %r: write stream closed", request_id)
 
-    async def _write_error(self, request_id: RequestId, error: ErrorData) -> None:
+    async def _write_error(self, request_id: RequestId, error: ErrorData, metadata: MessageMetadata = None) -> None:
         try:
-            await self._write(JSONRPCError(jsonrpc="2.0", id=request_id, error=error))
+            await self._write(JSONRPCError(jsonrpc="2.0", id=request_id, error=error), metadata)
         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
             logger.debug("dropped error for %r: write stream closed", request_id)
 

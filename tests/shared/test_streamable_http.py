@@ -1238,6 +1238,163 @@ async def test_streamable_http_client_resumption(event_app: tuple[SimpleEventSto
                 assert captured_notifications[0].params.data == "Second notification after lock"
 
 
+class _IdCollisionState:
+    """Synchronizes two tool calls so the test can force them to overlap deterministically.
+
+    `started["leg"]` fires the moment that leg's tool handler begins running (which is
+    always after the transport has registered its request stream, since dispatch follows
+    registration); the test awaits it instead of guessing at scheduling order.
+    `release["leg"]` is what the handler itself waits on before returning.
+    """
+
+    def __init__(self) -> None:
+        self.started: dict[str, anyio.Event] = {"fast": anyio.Event(), "slow": anyio.Event()}
+        self.release: dict[str, anyio.Event] = {"fast": anyio.Event(), "slow": anyio.Event()}
+
+
+async def _handle_id_collision_list_tools(
+    ctx: ServerRequestContext[_IdCollisionState], params: PaginatedRequestParams | None
+) -> ListToolsResult:
+    return ListToolsResult(
+        tools=[
+            Tool(
+                name="hold_until_released",
+                description="Blocks until the test releases the named leg, then returns that leg's own result",
+                input_schema={
+                    "type": "object",
+                    "properties": {"leg": {"type": "string"}},
+                    "required": ["leg"],
+                },
+            )
+        ]
+    )
+
+
+async def _handle_id_collision_call_tool(
+    ctx: ServerRequestContext[_IdCollisionState], params: CallToolRequestParams
+) -> CallToolResult:
+    assert params.arguments is not None
+    leg = params.arguments["leg"]
+    assert isinstance(leg, str)
+    state = ctx.lifespan_context
+    state.started[leg].set()
+    await state.release[leg].wait()
+    return CallToolResult(content=[TextContent(type="text", text=f"result-{leg}")])
+
+
+@pytest.fixture
+async def id_collision_app() -> AsyncIterator[tuple[_IdCollisionState, Starlette]]:
+    """An app whose one tool blocks until the test releases it, so two concurrent
+    requests that reuse a JSON-RPC id can be made to overlap without racing on scheduling.
+    """
+    state = _IdCollisionState()
+
+    @asynccontextmanager
+    async def lifespan(_server: Server[_IdCollisionState]) -> AsyncIterator[_IdCollisionState]:
+        yield state
+
+    server = Server(
+        "id-collision-server",
+        lifespan=lifespan,
+        on_list_tools=_handle_id_collision_list_tools,
+        on_call_tool=_handle_id_collision_call_tool,
+    )
+    session_manager = StreamableHTTPSessionManager(
+        app=server,
+        security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    app = Starlette(routes=[Mount("/mcp", app=session_manager.handle_request)])
+    async with session_manager.run():
+        yield state, app
+
+
+@pytest.mark.anyio
+async def test_concurrent_requests_sharing_a_json_rpc_id_each_receive_their_own_response(
+    id_collision_app: tuple[_IdCollisionState, Starlette],
+) -> None:
+    """Two concurrent `tools/call` POSTs on one stateful session that reuse a JSON-RPC id
+    each get the response to the request they actually sent, never the other's (#3137).
+
+    JSON-RPC only requires an id to be unique within the requestor's own stream, so a
+    session multiplexing independent clients (a gateway, a shared connector) can legally
+    reuse one - the typed client mints unique ids by construction and can't produce this,
+    so raw POSTs are the only way to construct the scenario.
+
+    "fast" is registered first and finishes first, while "slow" - registered second - is
+    still in flight: exactly the arrangement the issue reports, where the earlier request's
+    response landed in the later, still-open request's stream instead of its own.
+    """
+    state, app = id_collision_app
+    shared_id = "dup-id"
+
+    async with make_client(app) as client:
+        init_response = await client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+            json=INIT_REQUEST,
+        )
+        negotiated_version = extract_protocol_version_from_sse(init_response)
+        session_id = init_response.headers.get(MCP_SESSION_ID_HEADER)
+        assert session_id is not None
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            MCP_SESSION_ID_HEADER: session_id,
+            MCP_PROTOCOL_VERSION_HEADER: negotiated_version,
+        }
+
+        list_tools_response = await client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": "list-1", "method": "tools/list"},
+        )
+        tool_names = [tool["name"] for tool in first_sse_data(list_tools_response)["result"]["tools"]]
+        assert tool_names == ["hold_until_released"]
+
+        results: dict[str, dict[str, Any]] = {}
+        done: dict[str, anyio.Event] = {"fast": anyio.Event(), "slow": anyio.Event()}
+
+        async def call(leg: str) -> None:
+            response = await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": shared_id,
+                    "method": "tools/call",
+                    "params": {"name": "hold_until_released", "arguments": {"leg": leg}},
+                },
+            )
+            results[leg] = {"status": response.status_code, "body": first_sse_data(response)}
+            done[leg].set()
+
+        async with anyio.create_task_group() as tg:
+            # "fast" registers first, so on unpatched code its `_request_streams` entry
+            # is the one "slow" then overwrites.
+            tg.start_soon(call, "fast")
+            with anyio.fail_after(5):
+                await state.started["fast"].wait()
+
+            tg.start_soon(call, "slow")
+            with anyio.fail_after(5):
+                await state.started["slow"].wait()
+
+            # Release "fast" while "slow" is still in flight.
+            state.release["fast"].set()
+            with anyio.fail_after(5):
+                await done["fast"].wait()
+
+            # Let "slow" finish too, whether or not unpatched code already resolved its
+            # HTTP call early with someone else's payload.
+            state.release["slow"].set()
+            with anyio.fail_after(5):
+                await done["slow"].wait()
+
+        for leg in ("fast", "slow"):
+            assert results[leg]["status"] == 200
+            assert results[leg]["body"]["result"]["content"][0]["text"] == f"result-{leg}"
+
+
 @pytest.mark.anyio
 async def test_streamablehttp_server_sampling(basic_app: Starlette) -> None:
     """A server-initiated sampling request reaches the client callback and its result the tool."""
@@ -2228,12 +2385,12 @@ async def test_standalone_stream_teardown_between_dequeues_is_not_an_error(
     stream_registered = anyio.Event()
 
     class SignalingStreams(
-        dict[types.RequestId, tuple[MemoryObjectSendStream[EventMessage], MemoryObjectReceiveStream[EventMessage]]]
+        dict[StreamId, tuple[MemoryObjectSendStream[EventMessage], MemoryObjectReceiveStream[EventMessage]]]
     ):
         # Only the GET handler inserts here, so any insert is the standalone stream registration.
         def __setitem__(
             self,
-            key: types.RequestId,
+            key: StreamId,
             value: tuple[MemoryObjectSendStream[EventMessage], MemoryObjectReceiveStream[EventMessage]],
         ) -> None:
             super().__setitem__(key, value)

@@ -8,6 +8,7 @@ responses, with streaming support for long-running operations.
 
 import logging
 import re
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -30,7 +31,6 @@ from mcp_types import (
     JSONRPCMessage,
     JSONRPCRequest,
     JSONRPCResponse,
-    RequestId,
     jsonrpc_message_adapter,
 )
 from mcp_types.version import is_version_at_least
@@ -189,13 +189,13 @@ class StreamableHTTPServerTransport:
         self._security = TransportSecurityMiddleware(security_settings)
         self._retry_interval = retry_interval
         self._request_streams: dict[
-            RequestId,
+            StreamId,
             tuple[
                 MemoryObjectSendStream[EventMessage],
                 MemoryObjectReceiveStream[EventMessage],
             ],
         ] = {}
-        self._sse_stream_writers: dict[RequestId, MemoryObjectSendStream[SSEEvent]] = {}
+        self._sse_stream_writers: dict[StreamId, MemoryObjectSendStream[SSEEvent]] = {}
         self._terminated = False
         # Idle timeout cancel scope; managed by the session manager.
         self.idle_scope: anyio.CancelScope | None = None
@@ -205,7 +205,7 @@ class StreamableHTTPServerTransport:
         """Check if this transport has been explicitly terminated."""
         return self._terminated
 
-    def close_sse_stream(self, request_id: RequestId) -> None:
+    def close_sse_stream(self, stream_id: StreamId) -> None:
         """Close SSE connection for a specific request without terminating the stream.
 
         This method closes the HTTP connection for the specified request, triggering
@@ -216,20 +216,23 @@ class StreamableHTTPServerTransport:
         the client will reconnect after the retry interval specified in the priming event.
 
         Args:
-            request_id: The request ID whose SSE stream should be closed.
+            stream_id: The internal stream key (see `_request_streams`) whose SSE
+                stream should be closed. For a POST request's stream this is the
+                per-connection token minted in `_handle_post_request`, not the
+                caller's JSON-RPC id - the two only look alike for GET_STREAM_KEY.
 
         Note:
-            This is a no-op if there is no active stream for the request ID.
+            This is a no-op if there is no active stream for the given key.
             Requires event_store to be configured for events to be stored during
             the disconnect.
         """
-        writer = self._sse_stream_writers.pop(request_id, None)
+        writer = self._sse_stream_writers.pop(stream_id, None)
         if writer:  # pragma: no branch
             writer.close()
 
         # Also close and remove request streams
-        if request_id in self._request_streams:  # pragma: no branch
-            send_stream, receive_stream = self._request_streams.pop(request_id)
+        if stream_id in self._request_streams:  # pragma: no branch
+            send_stream, receive_stream = self._request_streams.pop(stream_id)
             send_stream.close()
             receive_stream.close()
 
@@ -254,7 +257,7 @@ class StreamableHTTPServerTransport:
         self,
         message: JSONRPCMessage,
         request: Request,
-        request_id: RequestId,
+        stream_id: StreamId,
         protocol_version: str,
     ) -> SessionMessage:
         """Create a session message with metadata including close_sse_stream callback.
@@ -262,12 +265,18 @@ class StreamableHTTPServerTransport:
         The close_sse_stream callbacks are only provided when the client supports
         resumability (protocol version >= 2025-11-25). Old clients can't resume if
         the stream is closed early because they didn't receive a priming event.
+
+        `stream_id` is always stamped onto the metadata so `_dispatch_request` can
+        echo it back on the eventual response - `message_router` needs it to route
+        the response to this physical POST's stream rather than to whichever stream
+        currently sits under the bare JSON-RPC id (see `stream_id` on
+        `ServerMessageMetadata`).
         """
         # Only provide close callbacks when client supports resumability
         if self._event_store and is_version_at_least(protocol_version, "2025-11-25"):
 
             async def close_stream_callback() -> None:
-                self.close_sse_stream(request_id)
+                self.close_sse_stream(stream_id)
 
             async def close_standalone_stream_callback() -> None:
                 self.close_standalone_sse_stream()
@@ -276,9 +285,10 @@ class StreamableHTTPServerTransport:
                 request_context=request,
                 close_sse_stream=close_stream_callback,
                 close_standalone_sse_stream=close_standalone_stream_callback,
+                stream_id=stream_id,
             )
         else:
-            metadata = ServerMessageMetadata(request_context=request)
+            metadata = ServerMessageMetadata(request_context=request, stream_id=stream_id)
 
         return SessionMessage(message, metadata=metadata)
 
@@ -302,12 +312,12 @@ class StreamableHTTPServerTransport:
 
     async def _run_sse_writer(
         self,
-        request_id: RequestId,
+        stream_id: StreamId,
         sse_stream_writer: MemoryObjectSendStream[SSEEvent],
         request_stream_reader: MemoryObjectReceiveStream[EventMessage],
         priming_event: SSEEvent | None,
     ) -> None:
-        """Forward `_request_streams[request_id]` onto the SSE wire for one POST."""
+        """Forward `_request_streams[stream_id]` onto the SSE wire for one POST."""
         try:
             async with sse_stream_writer, request_stream_reader:
                 if priming_event is not None:
@@ -322,8 +332,8 @@ class StreamableHTTPServerTransport:
             logger.exception("Error in SSE writer")
         finally:
             logger.debug("Closing SSE writer")
-            self._sse_stream_writers.pop(request_id, None)
-            await self._clean_up_memory_streams(request_id)
+            self._sse_stream_writers.pop(stream_id, None)
+            await self._clean_up_memory_streams(stream_id)
 
     def _create_error_response(
         self,
@@ -390,19 +400,19 @@ class StreamableHTTPServerTransport:
 
         return event_data
 
-    async def _clean_up_memory_streams(self, request_id: RequestId) -> None:
-        """Clean up memory streams for a given request ID."""
-        if request_id in self._request_streams:  # pragma: no branch
+    async def _clean_up_memory_streams(self, stream_id: StreamId) -> None:
+        """Clean up memory streams for a given internal stream key."""
+        if stream_id in self._request_streams:  # pragma: no branch
             try:
                 # Close the request stream
-                await self._request_streams[request_id][0].aclose()
-                await self._request_streams[request_id][1].aclose()
+                await self._request_streams[stream_id][0].aclose()
+                await self._request_streams[stream_id][1].aclose()
             except Exception:  # pragma: no cover
                 # During cleanup, we catch all exceptions since streams might be in various states
                 logger.debug("Error closing memory streams - may already be closed")
             finally:
                 # Remove the request stream from the mapping
-                self._request_streams.pop(request_id, None)
+                self._request_streams.pop(stream_id, None)
 
     async def handle_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Application entry point that handles all HTTP requests."""
@@ -547,15 +557,26 @@ class StreamableHTTPServerTransport:
                 else request.headers.get(MCP_PROTOCOL_VERSION_HEADER, DEFAULT_NEGOTIATED_VERSION)
             )
 
-            request_id = str(message.id)
+            # A JSON-RPC id is only unique within one client's own request
+            # stream (the spec never promises uniqueness across a whole
+            # session), so it cannot double as the key that routes this
+            # response back to this specific POST: a session multiplexing
+            # concurrent requests that reuse an id would silently cross-wire
+            # them (#3137). Mint an opaque per-connection stream key instead -
+            # unlike the id, it is never something the peer sent, so it can't
+            # collide with a concurrent request's key. `_write_result` /
+            # `_write_error` echo it back on the response's metadata (see
+            # `ServerMessageMetadata.stream_id`) so `message_router` below can
+            # route on it instead of the bare id.
+            stream_key = uuid.uuid4().hex
 
             if self.is_json_response_enabled:
-                self._request_streams[request_id] = anyio.create_memory_object_stream[EventMessage](
+                self._request_streams[stream_key] = anyio.create_memory_object_stream[EventMessage](
                     REQUEST_STREAM_BUFFER_SIZE
                 )
-                request_stream_reader = self._request_streams[request_id][1]
+                request_stream_reader = self._request_streams[stream_key][1]
                 # Process the message
-                metadata = ServerMessageMetadata(request_context=request)
+                metadata = ServerMessageMetadata(request_context=request, stream_id=stream_key)
                 session_message = SessionMessage(message, metadata=metadata)
                 await writer.send(session_message)
                 try:
@@ -595,20 +616,20 @@ class StreamableHTTPServerTransport:
                     )
                     await response(scope, receive, send)
                 finally:
-                    await self._clean_up_memory_streams(request_id)
+                    await self._clean_up_memory_streams(stream_key)
             else:
                 # Mint the priming event before any per-request state exists:
                 # `EventStore.store_event` is user code and may raise, in which
                 # case the outer handler returns a 500 with nothing to clean up.
                 # Still strictly precedes dispatch, so storage order == wire order.
-                priming_event = await self._mint_priming_event(request_id, protocol_version)
+                priming_event = await self._mint_priming_event(stream_key, protocol_version)
 
                 sse_stream_writer, sse_stream_reader = anyio.create_memory_object_stream[SSEEvent](0)
-                self._sse_stream_writers[request_id] = sse_stream_writer
-                self._request_streams[request_id] = anyio.create_memory_object_stream[EventMessage](
+                self._sse_stream_writers[stream_key] = sse_stream_writer
+                self._request_streams[stream_key] = anyio.create_memory_object_stream[EventMessage](
                     REQUEST_STREAM_BUFFER_SIZE
                 )
-                request_stream_reader = self._request_streams[request_id][1]
+                request_stream_reader = self._request_streams[stream_key][1]
 
                 headers = {
                     "Cache-Control": "no-cache, no-transform",
@@ -619,7 +640,7 @@ class StreamableHTTPServerTransport:
                 response = EventSourceResponse(
                     content=sse_stream_reader,
                     data_sender_callable=partial(
-                        self._run_sse_writer, request_id, sse_stream_writer, request_stream_reader, priming_event
+                        self._run_sse_writer, stream_key, sse_stream_writer, request_stream_reader, priming_event
                     ),
                     headers=headers,
                 )
@@ -630,12 +651,12 @@ class StreamableHTTPServerTransport:
                     async with anyio.create_task_group() as tg:
                         tg.start_soon(response, scope, receive, send)
                         # Then send the message to be processed by the server
-                        session_message = self._create_session_message(message, request, request_id, protocol_version)
+                        session_message = self._create_session_message(message, request, stream_key, protocol_version)
                         await writer.send(session_message)
                 except Exception:  # pragma: lax no cover
                     logger.exception("SSE response error")
                     await sse_stream_writer.aclose()
-                    await self._clean_up_memory_streams(request_id)
+                    await self._clean_up_memory_streams(stream_key)
                 finally:
                     await sse_stream_reader.aclose()
 
@@ -981,22 +1002,31 @@ class StreamableHTTPServerTransport:
                     async for session_message in write_stream_reader:  # pragma: no branch
                         # Determine which request stream(s) should receive this message
                         message = session_message.message
+                        metadata = session_message.metadata
                         target_request_id = None
+                        # `related_request_id` wins over the bare JSON-RPC id. For a
+                        # response, the dispatcher only populates it from this
+                        # request's `stream_id` (see `ServerMessageMetadata.stream_id`
+                        # and `_JSONRPCDispatchContext._routing_id`) - a token this
+                        # transport itself minted for the one physical POST it was
+                        # dispatched from, so it can't collide. Routing a response on
+                        # the bare id instead would misdeliver it whenever a session
+                        # multiplexes concurrent requests that reuse an id (legal per
+                        # spec - an id is only unique within one client's own request
+                        # stream), since a later request's id assignment would already
+                        # have overwritten this one's entry (#3137). Notifications
+                        # reach this branch too, exactly as before.
+                        if (
+                            metadata is not None
+                            and isinstance(metadata, ServerMessageMetadata)
+                            and metadata.related_request_id is not None
+                        ):
+                            target_request_id = str(metadata.related_request_id)
                         # Check if this is a response with a known request id.
                         # Null-id errors (e.g., parse errors) fall through to
                         # the GET stream since they can't be correlated.
-                        if isinstance(message, JSONRPCResponse | JSONRPCError) and message.id is not None:
+                        elif isinstance(message, JSONRPCResponse | JSONRPCError) and message.id is not None:
                             target_request_id = str(message.id)
-                        # Extract related_request_id from meta if it exists
-                        elif (
-                            session_message.metadata is not None
-                            and isinstance(
-                                session_message.metadata,
-                                ServerMessageMetadata,
-                            )
-                            and session_message.metadata.related_request_id is not None
-                        ):
-                            target_request_id = str(session_message.metadata.related_request_id)
 
                         request_stream_id = target_request_id if target_request_id is not None else GET_STREAM_KEY
 

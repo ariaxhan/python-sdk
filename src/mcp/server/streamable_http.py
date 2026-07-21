@@ -60,6 +60,15 @@ CONTENT_TYPE_SSE = "text/event-stream"
 # Special key for the standalone GET stream
 GET_STREAM_KEY = "_GET_stream"
 
+# Prefix for the private routing id minted when a POST arrives with a JSON-RPC
+# id that is already in flight on the session. JSON-RPC ids are unique only
+# within a single client's request stream, so a proxy or gateway that
+# multiplexes several clients over one MCP session legitimately reuses ids. Such
+# a request is routed under a private id so it keeps its own response stream
+# instead of overwriting the in-flight one; `message_router` restores the
+# client-facing id on the response. See issue #3137.
+DUPLICATE_REQUEST_ID_PREFIX: Final = "_dup_"
+
 # Buffer for the per-request `_request_streams` so the serial `message_router`
 # can deposit a response and move on instead of head-of-line blocking the
 # whole session on a lazily-started `sse_writer`. See #1764.
@@ -196,6 +205,11 @@ class StreamableHTTPServerTransport:
             ],
         ] = {}
         self._sse_stream_writers: dict[RequestId, MemoryObjectSendStream[SSEEvent]] = {}
+        # Maps a private routing id (see `_reserve_request_stream`) back to the
+        # client-facing JSON-RPC id, so `message_router` can restore it on the
+        # response of a request that shared an already-in-flight id.
+        self._duplicate_request_ids: dict[RequestId, RequestId] = {}
+        self._duplicate_request_seq = 0
         self._terminated = False
         # Idle timeout cancel scope; managed by the session manager.
         self.idle_scope: anyio.CancelScope | None = None
@@ -232,6 +246,7 @@ class StreamableHTTPServerTransport:
             send_stream, receive_stream = self._request_streams.pop(request_id)
             send_stream.close()
             receive_stream.close()
+        self._duplicate_request_ids.pop(request_id, None)
 
     def close_standalone_sse_stream(self) -> None:
         """Close the standalone GET SSE stream, triggering client reconnection.
@@ -390,6 +405,34 @@ class StreamableHTTPServerTransport:
 
         return event_data
 
+    def _reserve_request_stream(self, message: JSONRPCRequest) -> tuple[str, JSONRPCMessage]:
+        """Reserve a response-routing slot for an inbound request POST.
+
+        Returns the routing id to key the request stream on and the message to
+        dispatch (id-rewritten when the slot was remapped). Must be called
+        synchronously - before any `await` - so a concurrent request sharing the
+        same JSON-RPC id cannot race onto the same slot.
+
+        When the id is already in flight on this session, the request is routed
+        under a private id instead of overwriting the in-flight request's stream;
+        `message_router` restores the client-facing id on the response. This
+        keeps concurrent requests that legitimately share an id (a proxy or
+        gateway multiplexing clients over one session) correctly separated,
+        rather than dropping one caller's response onto the other's stream.
+        """
+        routing_id: str = str(message.id)
+        outbound: JSONRPCMessage = message
+        if routing_id in self._request_streams:
+            self._duplicate_request_seq += 1
+            routing_id = f"{DUPLICATE_REQUEST_ID_PREFIX}{self._duplicate_request_seq}"
+            while routing_id in self._request_streams:
+                self._duplicate_request_seq += 1
+                routing_id = f"{DUPLICATE_REQUEST_ID_PREFIX}{self._duplicate_request_seq}"
+            self._duplicate_request_ids[routing_id] = message.id
+            outbound = message.model_copy(update={"id": routing_id})
+        self._request_streams[routing_id] = anyio.create_memory_object_stream[EventMessage](REQUEST_STREAM_BUFFER_SIZE)
+        return routing_id, outbound
+
     async def _clean_up_memory_streams(self, request_id: RequestId) -> None:
         """Clean up memory streams for a given request ID."""
         if request_id in self._request_streams:  # pragma: no branch
@@ -403,6 +446,7 @@ class StreamableHTTPServerTransport:
             finally:
                 # Remove the request stream from the mapping
                 self._request_streams.pop(request_id, None)
+                self._duplicate_request_ids.pop(request_id, None)
 
     async def handle_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Application entry point that handles all HTTP requests."""
@@ -547,13 +591,13 @@ class StreamableHTTPServerTransport:
                 else request.headers.get(MCP_PROTOCOL_VERSION_HEADER, DEFAULT_NEGOTIATED_VERSION)
             )
 
-            request_id = str(message.id)
+            # Reserve the routing slot synchronously - no `await` between the
+            # in-flight check and the reservation - so a concurrent request that
+            # shares this JSON-RPC id cannot overwrite this request's stream.
+            request_id, message = self._reserve_request_stream(message)
+            request_stream_reader = self._request_streams[request_id][1]
 
             if self.is_json_response_enabled:
-                self._request_streams[request_id] = anyio.create_memory_object_stream[EventMessage](
-                    REQUEST_STREAM_BUFFER_SIZE
-                )
-                request_stream_reader = self._request_streams[request_id][1]
                 # Process the message
                 metadata = ServerMessageMetadata(request_context=request)
                 session_message = SessionMessage(message, metadata=metadata)
@@ -597,18 +641,22 @@ class StreamableHTTPServerTransport:
                 finally:
                     await self._clean_up_memory_streams(request_id)
             else:
-                # Mint the priming event before any per-request state exists:
-                # `EventStore.store_event` is user code and may raise, in which
-                # case the outer handler returns a 500 with nothing to clean up.
-                # Still strictly precedes dispatch, so storage order == wire order.
-                priming_event = await self._mint_priming_event(request_id, protocol_version)
+                # Mint the priming event before dispatch, so storage order ==
+                # wire order. The request stream is already reserved above (that
+                # reservation must be synchronous to be race-free); if this user
+                # `EventStore.store_event` raises, release the reserved slot so a
+                # store failure leaves no per-request state before the 500.
+                priming_event: SSEEvent | None = None
+                priming_ok = False
+                try:
+                    priming_event = await self._mint_priming_event(request_id, protocol_version)
+                    priming_ok = True
+                finally:
+                    if not priming_ok:
+                        await self._clean_up_memory_streams(request_id)
 
                 sse_stream_writer, sse_stream_reader = anyio.create_memory_object_stream[SSEEvent](0)
                 self._sse_stream_writers[request_id] = sse_stream_writer
-                self._request_streams[request_id] = anyio.create_memory_object_stream[EventMessage](
-                    REQUEST_STREAM_BUFFER_SIZE
-                )
-                request_stream_reader = self._request_streams[request_id][1]
 
                 headers = {
                     "Cache-Control": "no-cache, no-transform",
@@ -788,6 +836,7 @@ class StreamableHTTPServerTransport:
 
         # Clear the request streams dictionary immediately
         self._request_streams.clear()
+        self._duplicate_request_ids.clear()
         try:
             if self._read_stream_writer is not None:  # pragma: no branch
                 await self._read_stream_writer.aclose()
@@ -1000,6 +1049,15 @@ class StreamableHTTPServerTransport:
 
                         request_stream_id = target_request_id if target_request_id is not None else GET_STREAM_KEY
 
+                        # Restore the client-facing id on a response that was
+                        # routed under a private duplicate-id (see
+                        # `_reserve_request_stream`). Routing still uses the
+                        # private id, but the caller must see its own id echoed.
+                        if isinstance(message, JSONRPCResponse | JSONRPCError) and (
+                            request_stream_id in self._duplicate_request_ids
+                        ):
+                            message = message.model_copy(update={"id": self._duplicate_request_ids[request_stream_id]})
+
                         # Store the event if we have an event store,
                         # regardless of whether a client is connected
                         # messages will be replayed on the re-connect
@@ -1039,6 +1097,7 @@ class StreamableHTTPServerTransport:
                 for stream_id in list(self._request_streams.keys()):
                     await self._clean_up_memory_streams(stream_id)
                 self._request_streams.clear()
+                self._duplicate_request_ids.clear()
 
                 # Clean up the read and write streams
                 try:

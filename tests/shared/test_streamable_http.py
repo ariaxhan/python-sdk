@@ -48,6 +48,7 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import StreamableHTTPTransport, streamable_http_client
 from mcp.server import Server, ServerRequestContext
 from mcp.server.streamable_http import (
+    DUPLICATE_REQUEST_ID_PREFIX,
     GET_STREAM_KEY,
     MCP_PROTOCOL_VERSION_HEADER,
     MCP_SESSION_ID_HEADER,
@@ -2283,3 +2284,152 @@ async def test_standalone_stream_teardown_between_dequeues_is_not_an_error(
     assert body_chunks[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
     assert "Error in standalone SSE writer" not in caplog.text
     assert "Error in standalone SSE response" not in caplog.text
+
+
+# Regression tests for issue #3137: concurrent requests that share a JSON-RPC id on one
+# stateful session must each receive their own response. JSON-RPC ids are unique only within
+# a single client's request stream, so a gateway/proxy multiplexing several clients over one
+# MCP session legitimately produces colliding ids.
+CROSSING_SHARED_ID = 2
+
+
+def _crossing_server() -> tuple[Server[Any], dict[str, anyio.Event]]:
+    """A server whose two tools return distinct payloads but only after both are in flight.
+
+    Each tool signals its own start then waits for the other, so both requests are provably
+    mid-flight - and both response streams registered - before either response is produced.
+    That is exactly the window in which the id-collision overwrite occurred.
+    """
+    started = {"alice": anyio.Event(), "bob": anyio.Event()}
+
+    async def on_call_tool(ctx: ServerRequestContext[Any], params: CallToolRequestParams) -> CallToolResult:
+        name = params.name
+        started[name].set()
+        other = "bob" if name == "alice" else "alice"
+        with anyio.fail_after(5):
+            await started[other].wait()
+        return CallToolResult(content=[TextContent(type="text", text=f"SECRET-BELONGING-TO-{name}")])
+
+    server: Server[Any] = Server("crossing-repro", on_call_tool=on_call_tool)
+    return server, started
+
+
+async def _initialize_session(client: httpx2.AsyncClient) -> tuple[str, str]:
+    """Initialize a session over the transport and return its (session id, negotiated version)."""
+    response = await client.post(
+        "/mcp",
+        headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+        json=INIT_REQUEST,
+    )
+    assert response.status_code == 200
+    session_id = response.headers.get(MCP_SESSION_ID_HEADER)
+    assert session_id is not None
+    if response.headers.get("Content-Type") == "text/event-stream":
+        version = extract_protocol_version_from_sse(response)
+    else:
+        version = response.json()["result"]["protocolVersion"]
+    return session_id, version
+
+
+def _call_tool_body(tool: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": {}},
+        "id": CROSSING_SHARED_ID,
+    }
+
+
+@pytest.mark.anyio
+async def test_concurrent_json_requests_sharing_a_json_rpc_id_each_receive_their_own_response() -> None:
+    """Two concurrent JSON-mode tool calls sharing one id each get their own response, not crossed.
+
+    Regression for #3137: the transport keyed each in-flight request's response stream on the bare
+    JSON-RPC id and overwrote it, so one caller received the other's payload and hung waiting for
+    its own. Drives raw POSTs because the high-level client never reuses an in-flight id - the very
+    multiplexing scenario the bug is about.
+    """
+    server, _started = _crossing_server()
+    async with running_app(is_json_response_enabled=True, server=server) as app, make_client(app) as client:
+        session_id, version = await _initialize_session(client)
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            MCP_SESSION_ID_HEADER: session_id,
+            MCP_PROTOCOL_VERSION_HEADER: version,
+        }
+        received: dict[str, dict[str, Any]] = {}
+
+        async def call(tool: str) -> None:
+            response = await client.post("/mcp", headers=headers, json=_call_tool_body(tool))
+            assert response.status_code == 200
+            received[tool] = response.json()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(call, "alice")
+                tg.start_soon(call, "bob")
+
+        for tool in ("alice", "bob"):
+            body = received[tool]
+            assert body["id"] == CROSSING_SHARED_ID
+            assert body["result"]["content"][0]["text"] == f"SECRET-BELONGING-TO-{tool}"
+
+
+@pytest.mark.anyio
+async def test_concurrent_sse_requests_sharing_a_json_rpc_id_each_receive_their_own_response() -> None:
+    """The same crossing is prevented on SSE responses (the transport's default, and the reported mode)."""
+    server, _started = _crossing_server()
+    async with running_app(server=server) as app, make_client(app) as client:
+        session_id, version = await _initialize_session(client)
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            MCP_SESSION_ID_HEADER: session_id,
+            MCP_PROTOCOL_VERSION_HEADER: version,
+        }
+        received: dict[str, dict[str, Any]] = {}
+
+        async def call(tool: str) -> None:
+            response = await client.post("/mcp", headers=headers, json=_call_tool_body(tool))
+            assert response.status_code == 200
+            received[tool] = first_sse_data(response)
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(call, "alice")
+                tg.start_soon(call, "bob")
+
+        for tool in ("alice", "bob"):
+            body = received[tool]
+            assert body["id"] == CROSSING_SHARED_ID
+            assert body["result"]["content"][0]["text"] == f"SECRET-BELONGING-TO-{tool}"
+
+
+@pytest.mark.anyio
+async def test_reserve_request_stream_skips_a_client_supplied_duplicate_prefix_collision() -> None:
+    """A minted private routing id never clobbers a stream a client already holds under that key.
+
+    SDK-defined guard: private ids for in-flight id collisions are drawn from a reserved prefix,
+    but a client could send a real id in that same shape, so the reservation must skip any already
+    occupied candidate rather than overwrite it.
+    """
+    transport = StreamableHTTPServerTransport(mcp_session_id=None, is_json_response_enabled=True)
+    occupied = f"{DUPLICATE_REQUEST_ID_PREFIX}1"
+    # A client leg already holds the first private id the reservation would mint, and id 7 is in flight.
+    transport._request_streams[occupied] = anyio.create_memory_object_stream[EventMessage](1)  # pyright: ignore[reportPrivateUsage]
+    transport._request_streams["7"] = anyio.create_memory_object_stream[EventMessage](1)  # pyright: ignore[reportPrivateUsage]
+
+    try:
+        routing_id, outbound = transport._reserve_request_stream(  # pyright: ignore[reportPrivateUsage]
+            JSONRPCRequest(jsonrpc="2.0", id=7, method="ping")
+        )
+
+        assert routing_id == f"{DUPLICATE_REQUEST_ID_PREFIX}2"
+        assert isinstance(outbound, JSONRPCRequest)
+        assert outbound.id == routing_id
+        assert transport._duplicate_request_ids[routing_id] == 7  # pyright: ignore[reportPrivateUsage]
+    finally:
+        for send_stream, receive_stream in transport._request_streams.values():  # pyright: ignore[reportPrivateUsage]
+            send_stream.close()
+            receive_stream.close()
